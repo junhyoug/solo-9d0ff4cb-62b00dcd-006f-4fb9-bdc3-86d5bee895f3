@@ -1,21 +1,22 @@
 """FastAPI application: ingestion, histogram query, and demo-friendly docs."""
 
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Query, Request
+from starlette.background import BackgroundTask
+from starlette.responses import Response, StreamingResponse
 
 from .config import Settings
+from .json_stream import iter_json_chunks
 from .models import (
-    BucketOut,
-    BucketSample,
     ChainAccepted,
     ChainIn,
     QueryIn,
     QueryResult,
     ReportAccepted,
     ReportIn,
-    RouteBucket,
     StatsOut,
 )
 from .store import HistogramStore, Snapshot
@@ -23,6 +24,41 @@ from .store import HistogramStore, Snapshot
 # How many buckets to render between event-loop yields inside one response.
 # Keeps a wide query from monopolising the loop while it serialises itself.
 RENDER_CHUNK = 256
+
+
+class ChunkedJSONResponse(StreamingResponse):
+    """JSON response encoded cooperatively in small chunks.
+
+    The endpoint builds the plain ``QueryResult``-shaped content (same fields
+    and order as the ``response_model`` schema documented on ``/docs``) and
+    returns this response directly, so FastAPI skips its blocking
+    response-model dump.  A plain ``JSONResponse`` would then run one
+    blocking ``json.dumps`` over the whole body -- including a bucket sample
+    whose chain may contain hundreds of thousands of spans -- stalling
+    every concurrent ingest receipt for the duration.  Here
+    :func:`app.json_stream.iter_json_chunks` emits the same JSON bytes while
+    yielding to the event loop at regular work boundaries, so ``/reports``
+    and ``/chains`` keep being processed during a large response.
+    """
+
+    media_type = "application/json"
+
+    def __init__(
+        self,
+        content: Any,
+        status_code: int = 200,
+        headers: Mapping[str, str] | None = None,
+        media_type: str | None = None,
+        background: BackgroundTask | None = None,
+    ) -> None:
+        super().__init__(
+            iter_json_chunks(content),
+            status_code=status_code,
+            headers=dict(headers) if headers is not None else None,
+            media_type=media_type or self.media_type,
+            background=background,
+        )
+
 
 DESCRIPTION = """
 Ingests gateway latency reports (route, duration, trace ID) and tracer call
@@ -38,6 +74,9 @@ chain-bearing request.
   *latest* first report; buckets with no surviving chain return null.
 * One query may span several routes and always reflects a single instant.
 * Reports and evictions keep working while a query is in flight.
+* Large responses (a sample chain with very many spans) are encoded in
+  cooperative chunks, so a multi-megabyte JSON body never stalls ingest
+  receipts; the in-flight answer stays frozen at query time.
 
 Configure via ``HISTOGRAM_BUCKET_WIDTH_MS`` (default 100) and
 ``HISTOGRAM_MAX_CHAINS`` (default 100).
@@ -135,7 +174,9 @@ def create_app(
         description=(
             "Pass `route` repeatedly to cover several routes in one atomic "
             "snapshot, or omit it for all routes. Each bucket returns its count "
-            "and the full chain of its latest still-retained request, or `null`."
+            "and the full chain of its latest still-retained request, or `null`. "
+            "Large responses (for example a sample with very many spans) are "
+            "encoded in cooperative chunks so ingestion receipts are not blocked."
         ),
     )
     async def query_buckets(
@@ -146,7 +187,7 @@ def create_app(
                 description="Route to include; repeat the parameter for several routes."
             ),
         ] = None,
-    ) -> QueryResult:
+    ) -> Response:
         return await _render_query(store, _clean_routes(route))
 
     @app.post(
@@ -156,10 +197,12 @@ def create_app(
         summary="Histogram across one or more routes (JSON body)",
         description=(
             "Same atomic snapshot as GET /viz/buckets, but takes the route set "
-            "in a JSON body for routes with characters awkward in a query string."
+            "in a JSON body for routes with characters awkward in a query string. "
+            "Large responses are encoded in cooperative chunks so ingestion "
+            "receipts are not blocked."
         ),
     )
-    async def query_buckets_post(payload: QueryIn, store: StoreDep) -> QueryResult:
+    async def query_buckets_post(payload: QueryIn, store: StoreDep) -> Response:
         return await _render_query(store, payload.routes)
 
     # ------------------------------------------------------------------- ops
@@ -206,11 +249,23 @@ def _bucket_label(key: tuple[str, int], store: HistogramStore) -> str:
     return f"{route}:[{low:g},{high:g})ms"
 
 
-async def _render_query(store: HistogramStore, routes: list[str] | None) -> QueryResult:
-    """Render one atomic snapshot, yielding periodically for wide results."""
+async def _render_query(
+    store: HistogramStore, routes: list[str] | None
+) -> ChunkedJSONResponse:
+    """Build the wire content for one atomic snapshot and stream it.
+
+    The snapshot is frozen by the store before this runs; every value here
+    (including the opaque ``chain`` object) is the snapshot's own object
+    graph, so a chain refreshed or evicted while the body is being encoded
+    cannot alter the response.  The content is assembled as plain JSON-ready
+    dicts with the same fields and field order as ``QueryResult`` (which still
+    documents the schema on ``/docs``); the cooperative chunked encoder in
+    :mod:`app.json_stream` then emits the bytes without one blocking
+    ``json.dumps`` call over a huge chain.
+    """
     snapshot: Snapshot = await store.query(routes)
     # Rendering happens outside the store lock; chunked yields let ingestion
-    # proceed even while a large response is being assembled.
+    # proceed even while a wide result is being assembled.
     if routes is None:
         ordered_routes = sorted({key[0] for key in snapshot.counts})
     else:
@@ -223,12 +278,12 @@ async def _render_query(store: HistogramStore, routes: list[str] | None) -> Quer
                 seen.add(route_name)
                 ordered_routes.append(route_name)
 
-    route_outputs: list[RouteBucket] = []
+    route_outputs: list[dict[str, Any]] = []
     total_buckets = 0
     buckets_with_sample = 0
     rendered = 0
     for route_name in ordered_routes:
-        buckets: list[BucketOut] = []
+        buckets: list[dict[str, Any]] = []
         for key in sorted(
             (k for k in snapshot.counts if k[0] == route_name), key=lambda k: k[1]
         ):
@@ -237,36 +292,36 @@ async def _render_query(store: HistogramStore, routes: list[str] | None) -> Quer
             if sample is not None:
                 buckets_with_sample += 1
             low, high = store.bucket_bounds(key[1])
-            buckets.append(
-                BucketOut(
-                    index=key[1],
-                    range_ms=(low, high),
-                    count=count,
-                    sample=(
-                        BucketSample(
-                            trace_id=sample.trace_id,
-                            duration_ms=sample.duration_ms,
-                            first_reported_seq=sample.first_reported_seq,
-                            chain=sample.chain,
-                        )
-                        if sample is not None
-                        else None
-                    ),
-                )
-            )
+            bucket: dict[str, Any] = {
+                "index": key[1],
+                "range_ms": [low, high],
+                "count": count,
+                "sample": None,
+            }
+            if sample is not None:
+                # ``sample.chain`` is the exact payload object captured in
+                # the snapshot; the streamer only reads it.
+                bucket["sample"] = {
+                    "trace_id": sample.trace_id,
+                    "duration_ms": sample.duration_ms,
+                    "first_reported_seq": sample.first_reported_seq,
+                    "chain": sample.chain,
+                }
+            buckets.append(bucket)
             rendered += 1
             if rendered % RENDER_CHUNK == 0:
                 await store.render_yield_point()
         total_buckets += len(buckets)
-        route_outputs.append(RouteBucket(route=route_name, buckets=buckets))
+        route_outputs.append({"route": route_name, "buckets": buckets})
 
-    return QueryResult(
-        snapshot_version=snapshot.version,
-        bucket_width_ms=snapshot.bucket_width_ms,
-        routes=route_outputs,
-        total_buckets=total_buckets,
-        buckets_with_sample=buckets_with_sample,
-    )
+    content: dict[str, Any] = {
+        "snapshot_version": snapshot.version,
+        "bucket_width_ms": snapshot.bucket_width_ms,
+        "routes": route_outputs,
+        "total_buckets": total_buckets,
+        "buckets_with_sample": buckets_with_sample,
+    }
+    return ChunkedJSONResponse(content)
 
 
 app = create_app()

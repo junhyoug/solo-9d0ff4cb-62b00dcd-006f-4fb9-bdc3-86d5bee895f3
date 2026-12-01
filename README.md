@@ -55,6 +55,19 @@ Without Docker: `pip install -r requirements.txt` then
   Reports and evictions arriving mid-query are processed normally; the response
   reflects the instant of the snapshot. Snapshot capture is bounded by
   `max_chains` + bucket lookups, so the lock is never held for long.
+* **Cooperative large-response encoding** — a bucket sample can carry a chain
+  with hundreds of thousands of spans, and one normal `json.dumps` of that
+  body blocks the single event loop for seconds (offloading the call to a
+  thread does not help: the C encoder keeps the GIL). Both query endpoints
+  therefore return a `StreamingResponse` whose JSON is produced by
+  `app/json_stream.py`: the same compact JSON the old `JSONResponse`
+  produced (verified byte-for-byte), but walked in small fragments with an
+  event-loop yield every few hundred nodes. While a big response is streaming,
+  `/reports` and `/chains` are still handled and acknowledged promptly, and
+  chain retention/eviction proceeds normally. The stream reads only the
+  snapshot's own payload objects, so refreshing or evicting the sampled
+  chain mid-query cannot change the in-flight answer; a later query takes a
+  fresh snapshot and samples the updated state.
 
 ## Tests
 
@@ -66,6 +79,12 @@ pytest
 Covers both arrival orders, duplicate reports, sample selection by first-report
 order, eviction (including buckets losing their sample), multi-route atomicity,
 and a gated-slow-query test proving ingest/eviction continue during a query.
+`tests/test_large_response.py` additionally pins the large-response fix:
+streamed bytes are identical to stdlib `json.dumps`, the encoder yields to the
+loop while encoding a huge chain, concurrent `/reports` and `/chains` receipts
+stay prompt during GET/POST large queries, and a stream gated after the snapshot
+returns the original complete sample even after that chain is refreshed and
+evicted, while the next query sees `sample: null`.
 
 `scripts/demo.py` drives a running service through the two arrival orders and
 eviction and prints the resulting histogram:
